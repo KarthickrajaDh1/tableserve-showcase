@@ -1,0 +1,316 @@
+// =============================================================================
+// TableServe — Data Model
+// =============================================================================
+//
+// PATTERNS TO LOOK FOR:
+//
+// 1. Multi-tenancy via `restaurantId` on every operational model
+//    ---------------------------------------------------------------
+//    Restaurant is the tenant root. Every model that holds live data
+//    (Table, TableSession, MenuCategory, Order, Alert, Staff, ...) carries
+//    a `restaurantId` FK. Every staff API route reads `restaurantId` from
+//    the authenticated session and filters queries on it — never from the
+//    URL or body. See samples/03-require-owner.ts.
+//
+// 2. Price snapshotting for historical stability
+//    ---------------------------------------------------------------
+//    OrderItem.unitPrice and OrderItemModifier.priceDelta are snapshots
+//    at order time, not FKs to the current menu. Owners can change
+//    prices, delete modifiers, or remove menu items at any time without
+//    corrupting historical orders.
+//
+// 3. Soft delete on MenuItem and MenuCategory
+//    ---------------------------------------------------------------
+//    Hard delete would break the FK from OrderItem.menuItemId. `deleted`
+//    flag lets the owner remove items from the customer menu while
+//    preserving order history integrity.
+//
+// 4. Atomic per-restaurant per-day order numbering via RestaurantOrderCounter
+//    ---------------------------------------------------------------
+//    Composite PK (restaurantId, businessDate). Incremented atomically via
+//    INSERT ... ON CONFLICT DO UPDATE. Guarantees no duplicate order
+//    numbers under concurrent order placement. See samples/07-daily-order-counter.sql.
+//
+// 5. sessionVersion on Staff for JWT revocation
+//    ---------------------------------------------------------------
+//    Embedded in every JWT at sign-in. Incremented on deactivate, password
+//    reset, or role change. Every authenticated request re-verifies the DB
+//    value against the JWT claim. See samples/03-require-owner.ts.
+//
+// 6. IdempotencyKey table for exactly-once order/alert submission
+//    ---------------------------------------------------------------
+//    Customer devices may retry on network failure. Same key returns cached
+//    response instead of creating duplicate orders.
+//
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")   // Supabase transaction pooler (port 6543)
+  directUrl = env("DIRECT_URL")     // Direct connection (port 5432), migrations only
+}
+
+// ---------------------------------------------------------------------------
+// Tenant root
+// ---------------------------------------------------------------------------
+model Restaurant {
+  id               String                   @id @default(uuid())
+  name             String                   @db.VarChar(200)
+  slug             String                   @unique @db.VarChar(80)
+  phone            String?                  @db.VarChar(20)
+  address          String?
+  active           Boolean                  @default(true)
+  vatRegistered    Boolean                  @default(false)
+  createdAt        DateTime                 @default(now())
+
+  // Per-restaurant branding — applied to the customer menu as CSS variables
+  primaryColor     String                   @default("#059669") @db.VarChar(7)
+  backgroundColor  String                   @default("#0A0A0A") @db.VarChar(7)
+  accentColor      String                   @default("#F59E0B") @db.VarChar(7)
+  displayFont      String                   @default("Geist") @db.VarChar(50)
+  logoUrl          String?
+  avgPrepMinutes   Int                      @default(15)
+
+  // Feature flag — when false, all modifier UI is hidden and modifier
+  // selections on incoming orders are silently discarded
+  modifiersEnabled Boolean                  @default(false)
+
+  alerts           Alert[]
+  categories       MenuCategory[]
+  orders           Order[]
+  orderCounters    RestaurantOrderCounter[]
+  staff            Staff[]
+  tables           Table[]
+  sessions         TableSession[]
+}
+
+// ---------------------------------------------------------------------------
+// A physical table with a unique QR token
+// ---------------------------------------------------------------------------
+model Table {
+  id           String         @id @default(uuid())
+  restaurantId String
+  label        String         @db.VarChar(50)
+  qrToken      String         @unique @db.VarChar(12)  // 12-char token used in QR URLs
+  active       Boolean        @default(true)           // false = deactivated, returns 404 on scan
+  alerts       Alert[]
+  orders       Order[]
+  restaurant   Restaurant     @relation(fields: [restaurantId], references: [id])
+  sessions     TableSession[]
+}
+
+// ---------------------------------------------------------------------------
+// One dining group at a table. Opens when the first order is placed,
+// closes when the waiter marks the table done.
+// ---------------------------------------------------------------------------
+model TableSession {
+  id               String     @id @default(uuid())
+  restaurantId     String
+  tableId          String
+  status           String     @default("open") @db.VarChar(20)  // "open" | "closed"
+  roundCount       Int        @default(0)                        // incremented on each new order
+  openedAt         DateTime   @default(now())
+  closedAt         DateTime?
+  closedBy         String?                                       // role string of the closer
+  assignedWaiterId String?
+  assignedAt       DateTime?
+  orders           Order[]
+  restaurant       Restaurant @relation(fields: [restaurantId], references: [id])
+  table            Table      @relation(fields: [tableId], references: [id])
+  assignedWaiter   Staff?     @relation("AssignedSessions", fields: [assignedWaiterId], references: [id])
+
+  @@index([assignedWaiterId])
+}
+
+// ---------------------------------------------------------------------------
+// Menu structure
+// ---------------------------------------------------------------------------
+model MenuCategory {
+  id           String     @id @default(uuid())
+  restaurantId String
+  name         String     @db.VarChar(100)
+  sortOrder    Int        @default(0)   // Spaced by 10s to avoid ties on reorder
+  visible      Boolean    @default(true)
+  deleted      Boolean    @default(false)
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id])
+  items        MenuItem[]
+}
+
+model MenuItem {
+  id            String          @id @default(uuid())
+  categoryId    String
+  name          String          @db.VarChar(200)
+  description   String?
+  price         Decimal         @db.Decimal(8, 2)   // Always Number(price) before returning to client
+  available     Boolean         @default(true)      // Instant toggle from kitchen/waiter view
+  imageUrl      String?
+  tags          String[]                            // "halal", "vegetarian", "spicy", "gf", ...
+  deleted       Boolean         @default(false)     // Soft delete — FK from OrderItem prevents hard
+  sortOrder     Int             @default(1000)
+  allergens     String[]        @default([])        // "gluten", "dairy", "eggs", "nuts", ...
+  category      MenuCategory    @relation(fields: [categoryId], references: [id])
+  ModifierGroup ModifierGroup[]
+  orderItems    OrderItem[]
+}
+
+// ---------------------------------------------------------------------------
+// Orders
+// ---------------------------------------------------------------------------
+model Order {
+  id           String       @id @default(uuid())
+  restaurantId String
+  tableId      String
+  sessionId    String
+  roundNumber  Int          @default(1)                  // Which round of ordering within the session
+  status       String       @default("new") @db.VarChar(20)  // "new" | "preparing" | "ready"
+  customerNote String?
+  placedAt     DateTime     @default(now())
+  syncedAt     DateTime?
+  updatedAt    DateTime     @updatedAt
+  dailyNumber  Int?                                       // Per-restaurant per-business-day sequential number
+  restaurant   Restaurant   @relation(fields: [restaurantId], references: [id])
+  session      TableSession @relation(fields: [sessionId], references: [id])
+  table        Table        @relation(fields: [tableId], references: [id])
+  items        OrderItem[]
+}
+
+model OrderItem {
+  id                String              @id @default(uuid())
+  orderId           String
+  menuItemId        String
+  quantity          Int
+  unitPrice         Decimal             @db.Decimal(8, 2)  // *** SNAPSHOT at order time — never trust client ***
+  itemNote          String?
+  menuItem          MenuItem            @relation(fields: [menuItemId], references: [id])
+  order             Order               @relation(fields: [orderId], references: [id])
+  OrderItemModifier OrderItemModifier[]
+}
+
+// ---------------------------------------------------------------------------
+// Modifiers — restaurant-level toggle via Restaurant.modifiersEnabled
+// ---------------------------------------------------------------------------
+model ModifierGroup {
+  id             String           @id @default(dbgenerated("(gen_random_uuid())::text"))
+  menuItemId     String
+  name           String
+  required       Boolean          @default(false)
+  multiSelect    Boolean          @default(false)
+  minSelect      Int              @default(0)
+  maxSelect      Int              @default(1)
+  sortOrder      Int              @default(1000)
+  deleted        Boolean          @default(false)
+  MenuItem       MenuItem         @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  ModifierOption ModifierOption[]
+
+  @@index([menuItemId])
+}
+
+model ModifierOption {
+  id                String              @id @default(dbgenerated("(gen_random_uuid())::text"))
+  groupId           String
+  name              String
+  priceDelta        Decimal             @default(0) @db.Decimal(10, 2)  // Can be negative (e.g. "No cheese −R5")
+  available         Boolean             @default(true)
+  sortOrder         Int                 @default(1000)
+  deleted           Boolean             @default(false)
+  ModifierGroup     ModifierGroup       @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  OrderItemModifier OrderItemModifier[]
+
+  @@index([groupId])
+}
+
+// Selected options are snapshotted onto the order for historical stability.
+// name and priceDelta are copied — the FK to ModifierOption is kept for analytics only.
+model OrderItemModifier {
+  id               String         @id @default(dbgenerated("(gen_random_uuid())::text"))
+  orderItemId      String
+  modifierOptionId String
+  name             String         // SNAPSHOT at order time
+  priceDelta       Decimal        @default(0) @db.Decimal(10, 2)  // SNAPSHOT at order time
+  ModifierOption   ModifierOption @relation(fields: [modifierOptionId], references: [id])
+  OrderItem        OrderItem      @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+
+  @@index([orderItemId])
+}
+
+// ---------------------------------------------------------------------------
+// Table-side signals from the customer to the waiter
+// ---------------------------------------------------------------------------
+model Alert {
+  id           String     @id @default(uuid())
+  restaurantId String
+  tableId      String
+  type         String     @db.VarChar(30)   // "bill" | "assistance"
+  resolved     Boolean    @default(false)
+  createdAt    DateTime   @default(now())
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id])
+  table        Table      @relation(fields: [tableId], references: [id])
+}
+
+// ---------------------------------------------------------------------------
+// Staff — with sessionVersion for JWT revocation
+// ---------------------------------------------------------------------------
+model Staff {
+  id               String         @id @default(uuid())
+  restaurantId     String
+  name             String         @db.VarChar(100)
+  email            String         @unique @db.VarChar(200)
+  passwordHash     String                                 // bcrypt, 12 rounds
+  role             String         @db.VarChar(20)         // "owner" | "waiter" | "kitchen"
+  active           Boolean        @default(true)
+
+  // Incremented on deactivate, password reset, or role change.
+  // JWTs carry this value; mismatch on any authed request → 401.
+  sessionVersion   Int            @default(0)
+
+  restaurant       Restaurant     @relation(fields: [restaurantId], references: [id])
+  assignedSessions TableSession[] @relation("AssignedSessions")
+}
+
+// ---------------------------------------------------------------------------
+// Marketing leads from the landing page contact form
+// ---------------------------------------------------------------------------
+model Lead {
+  id             String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  restaurantName String
+  contactName    String
+  phone          String
+  message        String?
+  createdAt      DateTime @default(now())
+  status         String   @default("new")
+  source         String?  @default("landing")
+  ipAddress      String?
+  userAgent      String?
+
+  @@index([createdAt(sort: Desc)])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// Idempotency keys — dedupes retried order/alert submissions
+// ---------------------------------------------------------------------------
+model IdempotencyKey {
+  key            String   @id           // UUID v4 from the client
+  kind           String                 // "order" | "alert"
+  responseStatus Int
+  responseBody   Json
+  createdAt      DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Atomic per-restaurant per-day counter — see samples/07-daily-order-counter.sql
+// ---------------------------------------------------------------------------
+model RestaurantOrderCounter {
+  restaurantId String
+  businessDate String                                            // "YYYY-MM-DD" in SAST (UTC+2)
+  lastNumber   Int        @default(0)
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+
+  @@id([restaurantId, businessDate])
+}
