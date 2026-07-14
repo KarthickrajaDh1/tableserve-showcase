@@ -83,7 +83,7 @@ Full reasoning in [`DECISIONS.md`](./DECISIONS.md). Summary:
 * Idempotency keys on order and alert submission, so a network retry from a customer's phone doesn't double-charge them
 * Magic-byte verification on all uploaded images (extension and Content-Type are trivially spoofable)
 * Five HTTP security headers (HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy)
-* `unstable\_cache` on the customer menu page (1-hour TTL, tag-invalidated on any owner mutation)
+* `unstable_cache` on the customer menu page (1-hour TTL, tag-invalidated on any owner mutation)
 
 ## What I'm still working on
 
